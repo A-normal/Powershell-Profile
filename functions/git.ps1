@@ -13,6 +13,7 @@ function global:g {
         Write-Host '用法：g <f|sync|vv|sw|swp|s>' -ForegroundColor Yellow
         Write-Host '      g r <v|a>'
         Write-Host '      g st <l|a|d|p>'
+        Write-Host '      g pack [分支] [提交数] [输出目录]'
         return
     }
 
@@ -35,6 +36,102 @@ function global:g {
                 return
             }
             & git status
+        }
+        'pack' {
+            if ($Arguments.Count -gt 3) {
+                Write-Host '用法：g pack [分支] [提交数] [输出目录]' -ForegroundColor Yellow
+                return
+            }
+
+            $count = 5
+            if ($Arguments.Count -ge 2 -and
+                (-not [int]::TryParse($Arguments[1], [ref]$count) -or $count -lt 1)) {
+                throw '提交数必须是正整数。'
+            }
+
+            $repositoryRoot = & git rev-parse --show-toplevel
+            if ($LASTEXITCODE -ne 0) {
+                throw '请在 Git 工作区中执行 g pack。'
+            }
+
+            $branch = if ($Arguments.Count -ge 1) { $Arguments[0] } else { 'HEAD' }
+            $commit = & git -C $repositoryRoot rev-parse --verify --quiet --end-of-options "${branch}^{commit}"
+            if ($LASTEXITCODE -ne 0) {
+                throw "找不到可打包的提交：$branch"
+            }
+            if ($branch -ceq 'HEAD') {
+                $branch = & git -C $repositoryRoot symbolic-ref --short --quiet HEAD
+                if ($LASTEXITCODE -ne 0) {
+                    $branch = 'detached-' + $commit.Substring(0, 12)
+                }
+            }
+
+            $destination = if ($Arguments.Count -eq 3) {
+                $Arguments[2]
+            }
+            else {
+                [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)
+            }
+            if (-not $destination) {
+                throw '找不到桌面目录，请指定输出目录。'
+            }
+            $directory = Get-Item -LiteralPath $destination -ErrorAction Stop
+            if ($directory -isnot [System.IO.DirectoryInfo]) {
+                throw "输出路径必须是目录：$destination"
+            }
+
+            $safeBranch = $branch -replace '[<>:"/\\|?*\x00-\x1f]', '_'
+            $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+            $outputPath = Join-Path $directory.FullName "recent-files-$safeBranch-$timestamp.zip"
+            $temporaryName = [guid]::NewGuid().ToString('N')
+            $archivePath = Join-Path $directory.FullName "$temporaryName.tmp"
+            $historyPath = Join-Path ([IO.Path]::GetTempPath()) "$temporaryName.diff"
+
+            try {
+                $logOptions = @(
+                    "--max-count=$count", '--topo-order', '--diff-merges=first-parent', '--find-renames',
+                    '--no-color', '--no-decorate', '--no-notes', '--no-show-signature', '--no-ext-diff', '--no-textconv'
+                )
+                $changedPaths = @(& git -C $repositoryRoot log @logOptions --format= --name-only -z $commit --)
+                if ($LASTEXITCODE -ne 0) {
+                    throw '读取变更文件列表失败。'
+                }
+                $treePaths = @(& git -C $repositoryRoot ls-tree -r --name-only -z $commit)
+                if ($LASTEXITCODE -ne 0) {
+                    throw '读取提交文件树失败。'
+                }
+
+                $paths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                $paths.UnionWith(($changedPaths -join "`n").Split([char]0, [StringSplitOptions]::RemoveEmptyEntries))
+                $paths.IntersectWith(($treePaths -join "`n").Split([char]0, [StringSplitOptions]::RemoveEmptyEntries))
+                if ($paths.Count -gt 0) {
+                    $archivePaths = @($paths)
+                    & git -C $repositoryRoot --literal-pathspecs archive --format=zip --prefix=files/ "--output=$archivePath" $commit -- @archivePaths
+                    if ($LASTEXITCODE -ne 0) {
+                        throw '生成文件快照失败。'
+                    }
+                }
+
+                & git -C $repositoryRoot log @logOptions --reverse --format=fuller --encoding=UTF-8 --stat --patch --binary "--output=$historyPath" $commit --
+                if ($LASTEXITCODE -ne 0) {
+                    throw '导出提交历史失败。'
+                }
+
+                $archiveMode = if ($paths.Count -gt 0) { 'Update' } else { 'Create' }
+                $archive = [IO.Compression.ZipFile]::Open($archivePath, $archiveMode)
+                try {
+                    $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $historyPath, 'commits.diff')
+                }
+                finally {
+                    $archive.Dispose()
+                }
+
+                [IO.File]::Move($archivePath, $outputPath)
+                Get-Item -LiteralPath $outputPath
+            }
+            finally {
+                Remove-Item -LiteralPath $archivePath, $historyPath -ErrorAction SilentlyContinue
+            }
         }
         'sync' {
             if ($Arguments.Count -ne 0) {
@@ -325,6 +422,7 @@ function global:g {
             Write-Host '用法：g <f|sync|vv|sw|swp|s>' -ForegroundColor Yellow
             Write-Host '      g r <v|a>'
             Write-Host '      g st <l|a|d|p>'
+            Write-Host '      g pack [分支] [提交数] [输出目录]'
         }
     }
 }
@@ -332,7 +430,7 @@ function global:g {
 Register-ArgumentCompleter -CommandName g -ParameterName Command -ScriptBlock {
     param($commandName, $parameterName, $wordToComplete)
 
-    'f', 'sync', 'vv', 'sw', 'swp', 'r', 'st', 's' |
+    'f', 'sync', 'vv', 'sw', 'swp', 'r', 'st', 's', 'pack' |
     Where-Object { $_ -like "$wordToComplete*" } |
     ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)

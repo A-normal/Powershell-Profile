@@ -36,6 +36,7 @@ function global:pp {
                 Write-Host '  g <f|sync|vv|sw|swp|s> Git 获取、同步与分支操作'
                 Write-Host '  g r <v|a>              查看或添加远端'
                 Write-Host '  g st <l|a|d|p>         管理 stash'
+                Write-Host '  g pack [分支] [提交数] [输出目录]  打包近期提交'
             }
             if ($global:PSProfileConfig.Features.Run) {
                 Write-Host '  run <目标> [动作]    启动预设运行目标'
